@@ -1,0 +1,24 @@
+{
+  "_comment": [
+    "Tasks whose servers listen on fixed ports, keyed by task directory name, with the ports",
+    "each trial gets its own copy of (portmap.c). Found by scanning OpenThoughts-TBLite 2.0",
+    "instructions, tests, solutions and environment files for listening ports; tasks that only",
+    "mention port numbers in data files are not listed. rsa-jwt's grader accepts the API on",
+    "5000 or 8000 (the agent picks), so both are mapped. multi-server-configuration's nginx",
+    "listens on 80, which a userns container cannot bind in the host netns; mapped, it gets",
+    "an unprivileged port."
+  ],
+  "auth_token_race_condition": [8000, 6379],
+  "basic-message-queue": [8000],
+  "bloom-filter-cache-penetration-prevention": [8000],
+  "breast-cancer-mlflow": [5000, 8000],
+  "california-housing-api": [8000],
+  "db-migration-local-storage": [8000],
+  "etl_checkpoint_resume_bug": [5432],
+  "fix_async_worker_queue": [8000],
+  "grpc-plant-position-server": [5328],
+  "mlflow-register": [8080],
+  "multi-server-configuration": [80, 3000, 3001, 3002, 3003],
+  "rsa-jwt-token-api-redis-blacklist": [5000, 6379, 8000],
+  "token-auth-websocket": [8080]
+}

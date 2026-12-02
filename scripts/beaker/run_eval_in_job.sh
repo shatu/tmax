@@ -191,7 +191,7 @@ if [ -n "${EXTRA_UV_PIP_INSTALLS:-}" ]; then
 fi
 
 log "patching harbor for podman compat"
-uv run python - <<'PY'
+PORTMAP_DIR="$SCRIPT_DIR/portmap" uv run python - <<'PY'
 import os, pathlib, harbor
 hdir = pathlib.Path(harbor.__file__).parent
 
@@ -296,6 +296,38 @@ if os.environ.get("HARBOR_KEEP_TASK_IMAGES", "0") == "1":
         print("patched docker.py: dropped --rmi all (HARBOR_KEEP_TASK_IMAGES=1)")
 else:
     print("docker.py: keeping harbor stock --rmi all (images deleted per trial)")
+
+# Per-trial ports for tasks whose servers listen on fixed ports. All trial
+# containers share the job's host netns, so concurrent trials of such a task
+# collide (the second server cannot bind, or one trial's grader reaches
+# another trial's server). For tasks in scripts/beaker/portmap/tasks.json,
+# harbor_portmap.py mounts portmap.so as /etc/ld.so.preload with this trial's
+# own ports; processes inside still see the task's port numbers.
+# HARBOR_PORTMAP=0 disables.
+portmap_src = pathlib.Path(os.environ.get("PORTMAP_DIR", "")) / "harbor_portmap.py"
+if os.environ.get("HARBOR_PORTMAP", "1") == "0":
+    print("docker.py: portmap disabled (HARBOR_PORTMAP=0)")
+elif not portmap_src.is_file():
+    print(f"WARNING: {portmap_src} missing (old scripts upload?); fixed-port tasks share ports across trials")
+else:
+    import shutil
+    shutil.copy(portmap_src, hdir / "portmap.py")
+    docker_py = hdir / "environments/docker/docker.py"
+    text = docker_py.read_text()
+    old = ("        if self._mounts_compose_path:\n"
+           "            paths.append(self._mounts_compose_path)\n")
+    if "harbor.portmap" not in text:
+        if old in text:
+            text = text.replace(old, old + (
+                "\n"
+                "        from harbor.portmap import compose_override as _portmap_override\n"
+                "        _portmap = _portmap_override(self)\n"
+                "        if _portmap is not None:\n"
+                "            paths.append(_portmap)\n"))
+            docker_py.write_text(text)
+            print("patched docker.py: per-trial ports for fixed-port tasks (portmap)")
+        else:
+            print("WARNING: docker.py portmap patch target not found; fixed-port tasks share ports across trials")
 
 # Harbor's CLI exposes timeout multipliers but not the exact
 # AgentConfig.override_timeout_sec field. Let launch_eval set
@@ -429,6 +461,18 @@ if '"--override-with-envs",' not in text:
     openhands_py.write_text(text)
     print("patched openhands.py: apply env settings in headless mode")
 PY
+
+# portmap.so and its task list (see the docker.py portmap patch above), copied
+# off the read-only scripts mount so podman can bind-mount them into trials.
+if [ "${HARBOR_PORTMAP:-1}" != "0" ] && [ -f "$SCRIPT_DIR/portmap/portmap.so" ]; then
+    mkdir -p /tmp/harbor-portmap
+    cp "$SCRIPT_DIR/portmap/portmap.so" "$SCRIPT_DIR/portmap/tasks.json" /tmp/harbor-portmap/
+    chmod 0755 /tmp/harbor-portmap
+    chmod 0644 /tmp/harbor-portmap/portmap.so /tmp/harbor-portmap/tasks.json
+    export HARBOR_PORTMAP_SO=/tmp/harbor-portmap/portmap.so
+    export HARBOR_PORTMAP_TASKS=/tmp/harbor-portmap/tasks.json
+    log "portmap: per-trial ports for $(grep -c '": \[[0-9]' /tmp/harbor-portmap/tasks.json) fixed-port tasks"
+fi
 
 # --- 4. Bring podman service up (uses scripts/setup_podman_harbor.sh) -------
 log "starting podman service"
