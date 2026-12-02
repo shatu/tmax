@@ -217,15 +217,25 @@ if "network_mode: host" not in text:
 oracle = hdir / "agents/oracle.py"
 text = oracle.read_text()
 if "host_oracle_path.chmod(0o666)" not in text:
-    text = text.replace(
-        "if environment.is_mounted:\n            host_oracle_path.touch()",
-        "if environment.is_mounted:\n"
-        "            host_oracle_path.touch()\n"
-        "            host_oracle_path.chmod(0o666)\n"
-        "            host_oracle_path.parent.chmod(0o777)",
-    )
-    oracle.write_text(text)
-    print("patched oracle.py")
+    # Older harbor: `environment.is_mounted` at 8/12 spaces; harbor 0.6.6:
+    # `environment.capabilities.mounted` inside a try at 12/16 spaces. Without
+    # the chmod, the host-root 0644 oracle.txt can't be opened by the userns
+    # container for `(solve.sh) > oracle.txt`, so every oracle trial exits 1
+    # without running solve.sh and scores 0.
+    for cond, ind in (("environment.is_mounted", " " * 8),
+                      ("environment.capabilities.mounted", " " * 12)):
+        old = f"{ind}if {cond}:\n{ind}    host_oracle_path.touch()"
+        if old in text:
+            text = text.replace(
+                old,
+                old + f"\n{ind}    host_oracle_path.chmod(0o666)"
+                      f"\n{ind}    host_oracle_path.parent.chmod(0o777)",
+            )
+            oracle.write_text(text)
+            print("patched oracle.py")
+            break
+    else:
+        print("WARNING: oracle.py patch target not found; --agent oracle trials will fail to write oracle.txt")
 
 verifier = hdir / "verifier/verifier.py"
 text = verifier.read_text()
@@ -614,8 +624,15 @@ sglang)
         SERVER_CMD+=( --language-model-only )
     fi
     ;;
+none)
+    # No inference server, for harbor agents that need no model: `--agent oracle`
+    # runs each task's reference solution, which validates a dataset and its images
+    # under this job's exact podman setup. A placeholder process stands in for the
+    # server so the liveness watch below still works.
+    SERVER_CMD=( sleep infinity )
+    ;;
 *)
-    log "FATAL: ENGINE must be vllm or sglang, got '$ENGINE'"
+    log "FATAL: ENGINE must be vllm, sglang or none, got '$ENGINE'"
     exit 1
     ;;
 esac
@@ -681,6 +698,7 @@ fi
 # not exist", fatal for small runs and lost trials for large ones (notably the
 # 9B). So gate readiness on a real /v1/chat/completions succeeding.
 server_can_generate() {
+    [ "$ENGINE" = none ] && return 0
     curl -sf -X POST "http://localhost:$API_PORT/v1/chat/completions" \
         -H 'Content-Type: application/json' \
         -d "{\"model\":\"$SERVED_MODEL_NAME\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":1}" \
@@ -719,7 +737,7 @@ fi
 # Every trial times out with reward 0. Catch it here with one greedy raw completion
 # (no chat template / reasoning parser in the way): fail unless it contains letters.
 # SKIP_OUTPUT_SANITY_CHECK=1 disables this.
-if [ "${SKIP_OUTPUT_SANITY_CHECK:-0}" != "1" ]; then
+if [ "${SKIP_OUTPUT_SANITY_CHECK:-0}" != "1" ] && [ "$ENGINE" != none ]; then
     SANITY_RESP="$(curl -s -X POST "http://localhost:$API_PORT/v1/completions" \
         -H 'Content-Type: application/json' \
         -d "{\"model\":\"$SERVED_MODEL_NAME\",\"prompt\":\"The capital of France is\",\"max_tokens\":16,\"temperature\":0}" 2>&1 || true)"

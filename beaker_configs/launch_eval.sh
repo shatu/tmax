@@ -35,6 +35,8 @@ REVISION="main"
 SERVED_MODEL_NAME=""
 HARBOR_MODEL_NAME=""
 GPU_COUNT=8
+CPU_COUNT=""                        # optional Beaker CPU request (gantry --cpus)
+MEMORY=""                           # optional Beaker memory request (gantry --memory)
 TP_SIZE=""
 DP_SIZE=""
 ENGINE="vllm"
@@ -121,6 +123,10 @@ Options:
                          Miles eval image ($SGLANG_BEAKER_IMAGE).
                          Keep --tp 1 for Qwen3.5 (sgl-project/sglang#21039);
                          use --dp for more GPUs.
+                         none: no server, for model-free agents (--agent oracle
+                         validates a dataset); pair with --gpus 0 --cpus N --memory M.
+  --cpus N               Beaker CPU request (default: Beaker's share for the GPUs)
+  --memory MEM           Beaker memory request, e.g. 128GiB
   --vllm-version VER     vLLM package version for uvx (default: 0.19.1)
   --sglang-version VER   SGLang release to install when the image has no SGLang
                          (default: 0.5.21; the Miles image brings its own)
@@ -231,6 +237,8 @@ while [ $# -gt 0 ]; do
         --dp)              DP_SIZE="$2"; shift 2 ;;
         --port)            VLLM_PORT="$2"; shift 2 ;;
         --engine)          ENGINE="$2"; shift 2 ;;
+        --cpus)            CPU_COUNT="$2"; shift 2 ;;
+        --memory)          MEMORY="$2"; shift 2 ;;
         --vllm-version)    VLLM_VERSION="$2"; shift 2 ;;
         --sglang-version)  SGLANG_VERSION="$2"; shift 2 ;;
         --tool-call-parser) TOOL_CALL_PARSER="$2"; shift 2 ;;
@@ -319,7 +327,13 @@ case "$ENGINE" in
             echo "         (sgl-project/sglang#21039; Miles trains with one GPU per engine). Use --tp 1 --dp N." >&2
         fi
         ;;
-    *) echo "error: --engine must be vllm or sglang, got '$ENGINE'" >&2; exit 1 ;;
+    none)
+        ENGINE_VERSION="no inference server"
+        if [ "$GPU_COUNT" -gt 0 ]; then
+            echo "warning: --engine none with --gpus $GPU_COUNT: no server uses them; --gpus 0 --cpus N --memory M frees them" >&2
+        fi
+        ;;
+    *) echo "error: --engine must be vllm, sglang or none, got '$ENGINE'" >&2; exit 1 ;;
 esac
 [ "$REASONING_PARSER" = none ] && REASONING_PARSER=""
 
@@ -466,6 +480,12 @@ GANTRY_CMD=(
 
 if [ -n "$MIN_RUNTIME" ]; then
     GANTRY_CMD+=(--min-runtime "$MIN_RUNTIME")
+fi
+if [ -n "$CPU_COUNT" ]; then
+    GANTRY_CMD+=(--cpus "$CPU_COUNT")
+fi
+if [ -n "$MEMORY" ]; then
+    GANTRY_CMD+=(--memory "$MEMORY")
 fi
 if [ "$RETRIES" -gt 0 ]; then
     GANTRY_CMD+=(--retries "$RETRIES")
