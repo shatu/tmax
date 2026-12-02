@@ -65,6 +65,7 @@ MAX_MODEL_LEN=""
 DATASET="terminal-bench@2.0"
 DATASET_PATH=""
 HARBOR_ENV="docker"
+NETWORK_MODE="host"                 # trial container network: host (shared job netns) or pasta (own netns per trial)
 AGENT_IMPORT_PATH="Vanillux2Agent:Vanillux2Agent"
 N_CONCURRENT=8
 N_ATTEMPTS=1
@@ -171,6 +172,9 @@ Options:
   --dataset DS           harbor dataset (default: terminal-bench@2.0; also
                          valid: openthoughts-tblite@2.0)
   --harbor-env ENV       harbor environment backend (default: docker)
+  --network-mode MODE    trial container network (default: host): host = all trials share the
+                         job netns (fixed-port tasks need portmap); pasta = each trial gets its
+                         own netns via pasta (no port collisions; portmap off)
   --agent AGENT          harbor agent import path or named agent (default: Vanillux2Agent:Vanillux2Agent)
   --n-concurrent N       harbor --n-concurrent (default: 8)
   --n-attempts N         harbor -k (default: 1)
@@ -256,6 +260,7 @@ while [ $# -gt 0 ]; do
         --dataset)         DATASET="$2"; shift 2 ;;
         --dataset-path)    DATASET_PATH="$2"; shift 2 ;;
         --harbor-env)      HARBOR_ENV="$2"; shift 2 ;;
+        --network-mode)    NETWORK_MODE="$2"; shift 2 ;;
         --agent)           AGENT_IMPORT_PATH="$2"; shift 2 ;;
         --n-concurrent)    N_CONCURRENT="$2"; shift 2 ;;
         --n-attempts)      N_ATTEMPTS="$2"; shift 2 ;;
@@ -299,6 +304,11 @@ done
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-$(basename "$MODEL_PATH")}"
 TP_SIZE="${TP_SIZE:-$GPU_COUNT}"
 DP_SIZE="${DP_SIZE:-1}"
+
+case "$NETWORK_MODE" in
+    host|pasta) ;;
+    *) echo "Error: --network-mode must be host or pasta, got '$NETWORK_MODE'" >&2; exit 1 ;;
+esac
 
 case "$ENGINE" in
     vllm)
@@ -383,6 +393,7 @@ cat <<EOF
   GPUs:         ${GPU_COUNT} (TP=${TP_SIZE}, DP=${DP_SIZE})
   Dataset:      ${DATASET}
   Harbor env:   ${HARBOR_ENV}
+  Trial net:    ${NETWORK_MODE}
   Agent:        ${AGENT_IMPORT_PATH}
   Agent kwargs: ${EXTRA_AGENT_KWARGS:-<none>}
   Agent envs:   ${EXTRA_AGENT_ENVS:-<none>}
@@ -448,6 +459,7 @@ GANTRY_CMD=(
     --env "DATASET=${DATASET}"
     --env "DATASET_PATH=${DATASET_PATH}"
     --env "HARBOR_ENV=${HARBOR_ENV}"
+    --env "HARBOR_NETWORK_MODE=${NETWORK_MODE}"
     --env "AGENT_IMPORT_PATH=${AGENT_IMPORT_PATH}"
     --env "EXTRA_AGENT_KWARGS=${EXTRA_AGENT_KWARGS}"
     --env "EXTRA_AGENT_ENVS=${EXTRA_AGENT_ENVS}"

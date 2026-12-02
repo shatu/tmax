@@ -38,6 +38,13 @@
 #   MAX_MODEL_LEN            optional --max-model-len
 #   DATASET                  harbor dataset, e.g. terminal-bench@2.0
 #   HARBOR_ENV               harbor environment backend (default: docker)
+#   HARBOR_NETWORK_MODE      trial container network (default: host). host: every trial
+#                            container runs in the job's netns, so fixed-port tasks collide
+#                            across trials (portmap remaps the known ones). pasta: each trial
+#                            container gets its own netns through pasta (user-mode networking;
+#                            Beaker blocks bridges), so ports never collide and a trial cannot
+#                            reach other trials' or the inference server's sockets.
+#   HARBOR_PORTMAP           0 disables portmap (default: 1 with host networking, 0 with pasta)
 #   AGENT_IMPORT_PATH        e.g. Vanillux2Agent:Vanillux2Agent
 #   EXTRA_UV_PIP_INSTALLS    optional space-separated packages to uv pip install
 #   EXTRA_AGENT_KWARGS       optional newline-separated harbor --agent-kwarg values
@@ -71,6 +78,16 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 log() { printf '\n=== [%s] %s ===\n' "$(date -u +%H:%M:%S)" "$*"; }
+
+HARBOR_NETWORK_MODE="${HARBOR_NETWORK_MODE:-host}"
+case "$HARBOR_NETWORK_MODE" in
+    host) ;;
+    # Each trial has its own ports, so portmap has nothing to fix.
+    pasta) HARBOR_PORTMAP="${HARBOR_PORTMAP:-0}" ;;
+    *) log "FATAL: HARBOR_NETWORK_MODE must be host or pasta, got '$HARBOR_NETWORK_MODE'"; exit 1 ;;
+esac
+export HARBOR_NETWORK_MODE
+[ -n "${HARBOR_PORTMAP:-}" ] && export HARBOR_PORTMAP
 
 # --- 0. Workdir: clone repo if URL given, else use cwd ----------------------
 if [ -n "${REPO_GIT_URL:-}" ]; then
@@ -197,11 +214,14 @@ hdir = pathlib.Path(harbor.__file__).parent
 
 compose = hdir / "environments/docker/docker-compose-base.yaml"
 text = compose.read_text()
-if "network_mode: host" not in text:
+network_mode = os.environ.get("HARBOR_NETWORK_MODE", "host")
+if "network_mode:" not in text:
     text = text.replace(
         "  main:\n    volumes:",
-        "  main:\n    network_mode: host\n    volumes:",
+        f"  main:\n    network_mode: {network_mode}\n    volumes:",
     )
+    if f"network_mode: {network_mode}" not in text:
+        raise SystemExit(f"FATAL: could not set network_mode: {network_mode} in {compose}")
     for host, env in (
         ("HOST_VERIFIER_LOGS_PATH", "ENV_VERIFIER_LOGS_PATH"),
         ("HOST_AGENT_LOGS_PATH", "ENV_AGENT_LOGS_PATH"),
@@ -212,7 +232,7 @@ if "network_mode: host" not in text:
             f"${{{host}}}:${{{env}}}:U",
         )
     compose.write_text(text)
-    print("patched docker-compose-base.yaml")
+    print(f"patched docker-compose-base.yaml (network_mode: {network_mode})")
 
 oracle = hdir / "agents/oracle.py"
 text = oracle.read_text()
@@ -479,6 +499,15 @@ log "starting podman service"
 # shellcheck disable=SC1091
 source scripts/setup_podman_harbor.sh
 export DOCKER_HOST="${DOCKER_HOST:-unix:///tmp/podman.sock}"
+if [ "$HARBOR_NETWORK_MODE" = pasta ]; then
+    # pasta needs its binary and /dev/net/tun (setup_podman_harbor.sh creates the device);
+    # without them every trial would fail at container start.
+    if ! command -v pasta >/dev/null 2>&1 || [ ! -c /dev/net/tun ]; then
+        log "FATAL: HARBOR_NETWORK_MODE=pasta but pasta=$(command -v pasta || echo missing), /dev/net/tun=$([ -c /dev/net/tun ] && echo ok || echo missing). Aborting."
+        exit 1
+    fi
+    log "trial network: pasta, one netns per trial ($(command -v pasta)); portmap ${HARBOR_PORTMAP:-1}"
+fi
 
 # --- 4a. Docker Hub auth + mirror -------------------------------------------
 # tb2 task images live on Docker Hub; on a 267-trial run, harbor's
@@ -944,7 +973,11 @@ RESULT_JSON="jobs/$JOB_NAME/result.json"
     while true; do
         sleep "$PROGRESS_INTERVAL"
         [ -f "$RESULT_JSON" ] || continue
-        python3 - "$RESULT_JSON" <<'PY' || true
+        PASTA_PROCS=""
+        if [ "$HARBOR_NETWORK_MODE" = pasta ]; then
+            PASTA_PROCS="$(pgrep -c pasta 2>/dev/null || true)"
+        fi
+        python3 - "$RESULT_JSON" "$PASTA_PROCS" <<'PY' || true
 import json, sys, datetime
 try:
     d = json.load(open(sys.argv[1]))
@@ -964,7 +997,8 @@ for v in evals.values():
         mean = m
         break
 ts = datetime.datetime.utcnow().strftime("%H:%M:%S")
-print(f"=== [{ts}] progress: {done}/{total} trials  errors={errs}  mean={mean:.3f} ===",
+pasta = f"  pasta_procs={sys.argv[2]}" if len(sys.argv) > 2 and sys.argv[2] else ""
+print(f"=== [{ts}] progress: {done}/{total} trials  errors={errs}  mean={mean:.3f}{pasta} ===",
       flush=True)
 PY
     done
