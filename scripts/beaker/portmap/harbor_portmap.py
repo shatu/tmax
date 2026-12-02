@@ -90,7 +90,9 @@ def compose_override(env) -> Path | None:
     if not ports or not _SO or not Path(_SO).is_file():
         return None
     mapping = dict(zip(ports, _allocate(len(ports))))
-    d = Path(env.trial_paths.trial_dir) / "portmap"
+    # Absolute paths: compose resolves a relative bind source against --project-directory (the task's
+    # environment dir, not harbor's cwd), and podman then creates an empty directory there and mounts it.
+    d = Path(env.trial_paths.trial_dir).resolve() / "portmap"
     d.mkdir(parents=True, exist_ok=True)
     conf = d / "harbor-portmap.conf"
     conf.write_text("".join(f"{task_port} {trial_port}\n" for task_port, trial_port in mapping.items()))
@@ -99,10 +101,13 @@ def compose_override(env) -> Path | None:
     for f in (conf, preload):
         f.chmod(0o644)
     mounts = [
-        (_SO, "/usr/local/lib/harbor-portmap.so"),
+        (str(Path(_SO).resolve()), "/usr/local/lib/harbor-portmap.so"),
         (str(conf), "/etc/harbor-portmap.conf"),
         (str(preload), "/etc/ld.so.preload"),
     ]
+    for src, _ in mounts:
+        if not (Path(src).is_absolute() and Path(src).is_file()):
+            raise RuntimeError(f"portmap: bind source {src} is not an absolute path to a file")
     compose = {
         "services": {
             "main": {
