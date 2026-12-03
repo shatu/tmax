@@ -301,6 +301,10 @@ The fleet worker runs commands in a login shell, whose `/etc/profile` resets
 `/proc/1` is not the task container. The environment handles both: each exec
 re-applies podman exec's environment (the image's `ENV`), and the image
 WORKDIR comes from the session's own PID 1, found by pid namespace.
+Commands with no timeout (harbor runs the tests that way) or one over 280 s
+run detached in the container, under job control: a plain background job would
+start with SIGINT and SIGQUIT ignored, which made TB2.1 cancel-async-tasks
+fail for every solution (its tests SIGINT a subprocess) before 2026-12-03.
 `scripts/beaker/test_literegistry_env.py` checks these against a live gateway.
 
 Validated 2026-12-02 with harbor's oracle on the fleet: TB Lite

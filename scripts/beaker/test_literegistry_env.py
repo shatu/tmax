@@ -77,6 +77,10 @@ async def main():
             check("detached (no timeout)", (r.return_code, r.stdout, r.stderr) == (3, "done\n", "e\n"), repr(r))
             r = await env.exec("pwd; echo \"$FOO\"", cwd="/tmp", env={"FOO": "x"})
             check("detached cwd + env", r.stdout.split() == ["/tmp", "x"], repr(r.stdout))
+            # Harbor runs the tests without a timeout. As under docker exec, the
+            # command must not start with SIGINT/SIGQUIT ignored (mask 0x6).
+            r = await env.exec("sed -n 's/^SigIgn:[[:space:]]*//p' /proc/self/status")
+            check("detached keeps SIGINT/SIGQUIT", int(r.stdout.strip() or "6", 16) & 6 == 0, repr(r.stdout))
 
             literegistry_env._SYNC_MAX_S = 2  # route a short timeout through the detached path
             t0 = time.monotonic()

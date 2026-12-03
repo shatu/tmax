@@ -281,7 +281,10 @@ class LiteRegistryEnvironment(BaseEnvironment):
             f"D={q(job)}; cd \"$D\" || exit 1\n"
             f"{_CAPTURE_ENV}"
             "if command -v setsid >/dev/null 2>&1; then S=setsid; else S=; fi\n"
-            f"( $S $__E /bin/bash --noprofile --norc -c {q(body)} harbor-job \"$D\" "
+            # set -m: without job control bash starts a background job with
+            # SIGINT and SIGQUIT ignored, and every process the command starts
+            # inherits that (cancel-async-tasks' tests SIGINT a subprocess).
+            f"( set -m; $S $__E /bin/bash --noprofile --norc -c {q(body)} harbor-job \"$D\" "
             "</dev/null >/dev/null 2>&1 & )\n"
         )
         # Deadline from before the start, so the in-container timeout (which
