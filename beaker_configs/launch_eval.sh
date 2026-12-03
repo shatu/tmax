@@ -48,6 +48,8 @@ MAX_MODEL_LEN=""
 DATASET="terminal-bench@2.0"
 DATASET_PATH=""
 HARBOR_ENV="docker"
+LITEREGISTRY_GATEWAY=""             # --gateway: LiteRegistry fleet (sets HARBOR_ENV=literegistry)
+LITEREGISTRY_SERVICE="podman"
 AGENT_IMPORT_PATH="Vanillux2Agent:Vanillux2Agent"
 N_CONCURRENT=8
 N_ATTEMPTS=1
@@ -119,6 +121,13 @@ Options:
   --dataset DS           harbor dataset (default: terminal-bench@2.0; also
                          valid: openthoughts-tblite@2.0)
   --harbor-env ENV       harbor environment backend (default: docker)
+  --gateway URL          run task containers on a LiteRegistry Podman fleet behind
+                         this gateway (e.g. http://jupiter-cs-aus-483.reviz.ai2.in:29689)
+                         instead of podman in the job; sets --harbor-env literegistry.
+                         Needs prebuilt task images and a host-side agent
+                         (Vanillux2Agent or oracle). See docs/running_evals.md.
+  --literegistry-service NAME
+                         fleet service to request containers from (default: podman)
   --agent AGENT          harbor agent import path or named agent (default: Vanillux2Agent:Vanillux2Agent)
   --n-concurrent N       harbor --n-concurrent (default: 8)
   --n-attempts N         harbor -k (default: 1)
@@ -192,6 +201,8 @@ while [ $# -gt 0 ]; do
         --dataset)         DATASET="$2"; shift 2 ;;
         --dataset-path)    DATASET_PATH="$2"; shift 2 ;;
         --harbor-env)      HARBOR_ENV="$2"; shift 2 ;;
+        --gateway)         LITEREGISTRY_GATEWAY="$2"; HARBOR_ENV="literegistry"; shift 2 ;;
+        --literegistry-service) LITEREGISTRY_SERVICE="$2"; shift 2 ;;
         --agent)           AGENT_IMPORT_PATH="$2"; shift 2 ;;
         --n-concurrent)    N_CONCURRENT="$2"; shift 2 ;;
         --n-attempts)      N_ATTEMPTS="$2"; shift 2 ;;
@@ -231,6 +242,17 @@ while [ $# -gt 0 ]; do
 done
 
 # --- derive defaults ---------------------------------------------------------
+if [ "$HARBOR_ENV" = "literegistry" ]; then
+    if [ -z "$LITEREGISTRY_GATEWAY" ]; then
+        echo "error: --harbor-env literegistry needs --gateway URL" >&2
+        exit 1
+    fi
+    # Fail at launch rather than after the job queues and loads the model.
+    if ! curl -fsS --max-time 15 "${LITEREGISTRY_GATEWAY%/}/health" >/dev/null; then
+        echo "error: LiteRegistry gateway ${LITEREGISTRY_GATEWAY} is not reachable from here" >&2
+        exit 1
+    fi
+fi
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-$(basename "$MODEL_PATH")}"
 TP_SIZE="${TP_SIZE:-$GPU_COUNT}"
 DP_SIZE="${DP_SIZE:-1}"
@@ -275,7 +297,7 @@ cat <<EOF
   HF config:    ${VLLM_HF_CONFIG_PATH:-<model repo>}
   GPUs:         ${GPU_COUNT} (TP=${TP_SIZE}, DP=${DP_SIZE})
   Dataset:      ${DATASET}
-  Harbor env:   ${HARBOR_ENV}
+  Harbor env:   ${HARBOR_ENV}${LITEREGISTRY_GATEWAY:+ (gateway ${LITEREGISTRY_GATEWAY}, service ${LITEREGISTRY_SERVICE})}
   Agent:        ${AGENT_IMPORT_PATH}
   Agent kwargs: ${EXTRA_AGENT_KWARGS:-<none>}
   Agent envs:   ${EXTRA_AGENT_ENVS:-<none>}
@@ -332,6 +354,8 @@ GANTRY_CMD=(
     --env "DATASET=${DATASET}"
     --env "DATASET_PATH=${DATASET_PATH}"
     --env "HARBOR_ENV=${HARBOR_ENV}"
+    --env "LITEREGISTRY_GATEWAY=${LITEREGISTRY_GATEWAY}"
+    --env "LITEREGISTRY_SERVICE=${LITEREGISTRY_SERVICE}"
     --env "AGENT_IMPORT_PATH=${AGENT_IMPORT_PATH}"
     --env "EXTRA_AGENT_KWARGS=${EXTRA_AGENT_KWARGS}"
     --env "EXTRA_AGENT_ENVS=${EXTRA_AGENT_ENVS}"

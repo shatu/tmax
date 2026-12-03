@@ -193,6 +193,7 @@ From [`run_eval_in_job.sh`](../scripts/beaker/run_eval_in_job.sh):
 | `--n-attempts N` | `1` | harbor `-k`. |
 | `--n-tasks N` | all | Run only the first N tasks of the dataset (harbor `--n-tasks`). |
 | `--harbor-env ENV` | `docker` | Harbor backend; `daytona` installs `harbor[daytona]` and wires `DAYTONA_API_KEY`. |
+| `--gateway URL` | unset | Run task containers on a LiteRegistry Podman fleet (`--harbor-env literegistry`). See [LiteRegistry fleet](#task-containers-on-a-literegistry-fleet---gateway). |
 | `--override-cpus/-gpus/-memory-mb/-storage-mb`, `--*-timeout-multiplier` | unset | Pass-through Harbor resource/timeout overrides (`HARBOR_OVERRIDE_*` / `HARBOR_*_TIMEOUT_MULTIPLIER`). |
 | `--docker-image IMG` / `--image IMG` | `shashankg/tmax-vllm-eval_latest` | Public Docker image vs. a Beaker image/ID (each clears the other). A Beaker image name is resolved to its ID at launch, and `eval_meta.json` records name, ID and description. The default is built from [`scripts/beaker/Dockerfile.vllm_eval`](../scripts/beaker/Dockerfile.vllm_eval) by [`build_vllm_eval_image.sh`](../scripts/beaker/build_vllm_eval_image.sh), which also pushes a permanent `tmax-vllm-eval_<commit>`; both descriptions name the build commit. It replaced `hamishivi/tmax-eval-interactive` (2026-11-06), which still works with `--image`. |
 | `--max-model-len LEN` | unset | vLLM context length. Pass `32768` for Qwen3.5 so the 262k default KV cache fits one GPU and vLLM actually starts. |
@@ -241,6 +242,65 @@ shatu/miles#12 (which pins a trial to a gateway-routed engine with
   `X-Data-Parallel-Rank` on every call. vLLM (0.19.1) and SGLang (0.5.21) both
   route on that header. Not an agent kwarg, so `config.json` and resume are
   unchanged.
+
+  Replaying 64 recorded tmax-4b TB Lite trajectories (12 turns each, recorded
+  bash times between calls) against vLLM 0.19.1 tp1 dp2 on 2 L40S at 16
+  concurrent: prefix-cache hit rate 67% → 81%, model call p50 6.0 → 5.6 s,
+  p90 10.6 → 9.7 s.
+
+### Task containers on a LiteRegistry fleet (`--gateway`)
+
+`--gateway URL` runs each trial's container on a LiteRegistry Podman fleet
+instead of podman inside the eval job
+([`scripts/beaker/literegistry_env.py`](../scripts/beaker/literegistry_env.py),
+adapted from shatu/miles#12). The job then runs only vLLM and harbor, so
+`--n-concurrent` is no longer bounded by the node's CPUs, disk and podman, and
+the job skips podman, compose, the registry mirror and the Docker Hub login.
+
+```bash
+./beaker_configs/launch_eval.sh allenai/tmax-4b --gpus 2 --tp 1 --dp 2 \
+    --gateway http://jupiter-cs-aus-483.reviz.ai2.in:29689 \
+    --dataset-path /weka/oe-adapt-default/shashankg/datasets/openthoughts-tblite-2.0-prebuilt \
+    --n-concurrent 64 --n-attempts 5 ...
+```
+
+The gateway above was live on 2026-12-02 (literegistry 1.0.61, ~384 `podman`
+replicas × 8 sessions, per-container 16g memory / 2048 pids, pasta network);
+fleets move, so check `curl $GW/v1/models` first. Both `launch_eval.sh` and
+the job check that the gateway has replicas of `--literegistry-service`
+(default `podman`).
+
+Requirements: tasks with a prebuilt `[environment] docker_image` (TB2.1, the
+prebuilt TB Lite copy; the fleet cannot build Dockerfiles), and an agent that
+runs in the harbor process (`Vanillux2Agent`, `oracle`). Built-in agents run
+inside the task container and call the model at the job's localhost, which a
+fleet container can't reach; the job refuses them.
+
+How a trial differs from the docker path:
+
+| | docker (podman in the job) | `--gateway` |
+|---|---|---|
+| network | host netns (or `--network-mode pasta`) | own netns per container (pasta) |
+| memory / pids | unlimited (`cgroups="disabled"`) | fleet's per-container limit (16g / 2048) |
+| task cpus/memory | not applied | not applied |
+| commands > 128 KiB | fail with E2BIG | work (sent on stdin) |
+| exec timeout | raises; command keeps running in the container | raises; command killed |
+| image entrypoint | runs | runs |
+
+The fleet worker runs commands in a login shell, whose `/etc/profile` resets
+`PATH` on Debian/Ubuntu images, and its sessions see the worker's `/proc`, so
+`/proc/1` is not the task container. The environment handles both: each exec
+re-applies podman exec's environment (the image's `ENV`), and the image
+WORKDIR comes from the session's own PID 1, found by pid namespace.
+`scripts/beaker/test_literegistry_env.py` checks these against a live gateway.
+
+Validated 2026-12-02 with harbor's oracle on the fleet: TB Lite
+acl-permissions-inheritance, auth_token_race_condition,
+build-system-task-ordering (`-wd` image), hydra-debug-slurm-mode (WORKDIR
+/app/src), sales-data-csv-analysis (/home/model) all 1.0; TB2.1 fix-git,
+configure-git-webserver, git-multibranch and mailman 1.0 (the last three are
+impossible under host networking), build-cython-ext 0 (0 on our podman paths
+too). Environment setup 2-35 s per trial.
 
 ### Running the podman path locally
 

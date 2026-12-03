@@ -17,7 +17,12 @@
 #   DP_SIZE                  --data-parallel-size (default: 1)
 #   MAX_MODEL_LEN            optional --max-model-len
 #   DATASET                  harbor dataset, e.g. terminal-bench@2.0
-#   HARBOR_ENV               harbor environment backend (default: docker)
+#   HARBOR_ENV               harbor environment backend (default: docker).
+#                            literegistry: task containers run on a LiteRegistry
+#                            Podman fleet (scripts/beaker/literegistry_env.py);
+#                            no podman in this job.
+#   LITEREGISTRY_GATEWAY     gateway root URL (required for HARBOR_ENV=literegistry)
+#   LITEREGISTRY_SERVICE     fleet service name (default: podman)
 #   AGENT_IMPORT_PATH        e.g. Vanillux2Agent:Vanillux2Agent
 #   EXTRA_UV_PIP_INSTALLS    optional space-separated packages to uv pip install
 #   EXTRA_AGENT_KWARGS       optional newline-separated harbor --agent-kwarg values
@@ -64,8 +69,42 @@ if [ -n "${REPO_GIT_URL:-}" ]; then
     cd "$WORKDIR"
 fi
 
+# --- 0a. Remote sandboxes (HARBOR_ENV=literegistry) -------------------------
+# Task containers run on a LiteRegistry Podman fleet, so this job needs no
+# podman, compose, registry mirror or Docker Hub login. Check the gateway now,
+# before the inference server spends minutes loading.
+REMOTE_SANDBOX=0
+if [ "${HARBOR_ENV:-docker}" = "literegistry" ]; then
+    REMOTE_SANDBOX=1
+    : "${LITEREGISTRY_SERVICE:=podman}"
+    export LITEREGISTRY_SERVICE
+    if [ -z "${LITEREGISTRY_GATEWAY:-}" ]; then
+        log "FATAL: HARBOR_ENV=literegistry needs LITEREGISTRY_GATEWAY (launch_eval.sh --gateway URL)"
+        exit 1
+    fi
+    export LITEREGISTRY_GATEWAY="${LITEREGISTRY_GATEWAY%/}"
+    # Built-in agents (mini-swe-agent, ...) run INSIDE the task container and
+    # call the model at this job's localhost, which a fleet container can't
+    # reach. Host-side agents (module:Class, e.g. Vanillux2Agent) and the
+    # oracle work.
+    case "${AGENT_IMPORT_PATH:-}" in
+        *:*|oracle|nop) ;;
+        *) log "FATAL: HARBOR_ENV=literegistry supports host-side agents (module:Class) and oracle, not '${AGENT_IMPORT_PATH:-}'"
+           exit 1 ;;
+    esac
+    LR_REPLICAS="$(curl -fsS --max-time 20 "$LITEREGISTRY_GATEWAY/v1/models" 2>/dev/null \
+        | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(next((len(m.get("metadata") or []) for m in d if m.get("id")==sys.argv[1]), 0))' "$LITEREGISTRY_SERVICE" 2>/dev/null || echo 0)"
+    if [ "${LR_REPLICAS:-0}" -lt 1 ]; then
+        log "FATAL: LiteRegistry gateway $LITEREGISTRY_GATEWAY is unreachable or has no '$LITEREGISTRY_SERVICE' replicas"
+        exit 1
+    fi
+    log "LiteRegistry gateway $LITEREGISTRY_GATEWAY: $LR_REPLICAS '$LITEREGISTRY_SERVICE' replicas"
+fi
+
 # --- 1. Install podman + deps -----------------------------------------------
-if ! command -v podman >/dev/null 2>&1; then
+if [ "$REMOTE_SANDBOX" = 1 ]; then
+    log "remote sandboxes: skipping podman install/config (steps 1-2, 4)"
+elif ! command -v podman >/dev/null 2>&1; then
     log "installing podman + helpers"
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
@@ -74,6 +113,8 @@ if ! command -v podman >/dev/null 2>&1; then
 fi
 
 # --- 2. Write containers.conf -----------------------------------------------
+# (Through the compose plugin install: local podman only.)
+if [ "$REMOTE_SANDBOX" != 1 ]; then
 log "writing /etc/containers/containers.conf"
 mkdir -p /etc/containers
 cat > /etc/containers/containers.conf <<'CONF'
@@ -133,6 +174,7 @@ if ! docker compose version >/dev/null 2>&1; then
         -o /root/.docker/cli-plugins/docker-compose
     chmod +x /root/.docker/cli-plugins/docker-compose
 fi
+fi  # REMOTE_SANDBOX != 1
 
 log "running uv sync"
 if ! command -v uv >/dev/null 2>&1; then
@@ -143,6 +185,12 @@ uv sync
 if [ "${HARBOR_ENV:-docker}" = "daytona" ]; then
     log "installing harbor daytona extra"
     uv pip install 'harbor[daytona]'
+fi
+if [ "$REMOTE_SANDBOX" = 1 ]; then
+    # Same pin as shatu/miles#12's tblite_eval/requirements.txt.
+    : "${LITEREGISTRY_CLIENT_VERSION:=0.1.7}"
+    log "installing literegistry-podman-client==${LITEREGISTRY_CLIENT_VERSION}"
+    uv pip install "literegistry-podman-client==${LITEREGISTRY_CLIENT_VERSION}"
 fi
 if [ -n "${EXTRA_UV_PIP_INSTALLS:-}" ]; then
     log "installing extra packages: ${EXTRA_UV_PIP_INSTALLS}"
@@ -381,6 +429,8 @@ if '"--override-with-envs",' not in text:
 PY
 
 # --- 4. Bring podman service up (uses scripts/setup_podman_harbor.sh) -------
+# (Steps 4 and 4a: local podman only.)
+if [ "$REMOTE_SANDBOX" != 1 ]; then
 log "starting podman service"
 # shellcheck disable=SC1091
 source scripts/setup_podman_harbor.sh
@@ -433,6 +483,7 @@ else
     log "FATAL: DOCKER_PAT not set; refusing to fall back to anonymous pulls. Provide the DOCKER_PAT secret. Aborting."
     exit 1
 fi
+fi  # REMOTE_SANDBOX != 1
 
 # --- 5. Start vLLM in the background ----------------------------------------
 : "${VLLM_VERSION:=0.19.1}"
@@ -616,9 +667,16 @@ fi
 : "${HARBOR_MODEL_NAME:=$MODEL_PROVIDER/$SERVED_MODEL_NAME}"
 
 HARBOR_CMD=( uv run harbor run
-             --model "$HARBOR_MODEL_NAME"
-             --env "${HARBOR_ENV:-docker}"
-             --n-concurrent "$N_CONCURRENT"
+             --model "$HARBOR_MODEL_NAME" )
+if [ "$REMOTE_SANDBOX" = 1 ]; then
+    # scripts/beaker is uploaded from the launching tree, so the environment
+    # module is importable from here.
+    export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+    HARBOR_CMD+=( --environment-import-path literegistry_env:LiteRegistryEnvironment )
+else
+    HARBOR_CMD+=( --env "${HARBOR_ENV:-docker}" )
+fi
+HARBOR_CMD+=( --n-concurrent "$N_CONCURRENT"
              --job-name "$JOB_NAME"
              -k "$N_ATTEMPTS" )
 # DATASET_PATH (a local dir on a mounted weka fs, harbor --path) overrides the
