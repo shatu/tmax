@@ -206,6 +206,42 @@ From [`run_eval_in_job.sh`](../scripts/beaker/run_eval_in_job.sh):
 > ⚠️ Gantry submits a git SHA, not your working tree. Commit and push first, or
 > pass `--repo-ref`. The script warns if the SHA isn't on a remote branch.
 
+### Throughput: what sets an eval's wall clock
+
+An eval is bound by how many trials run at once, not by the model. Measured on
+tmax-4b, k=5, 2 H100s (vLLM tp1 dp2), `--n-concurrent 16` (01M8TW5P TB Lite,
+01M8TW5Z TB2.1):
+
+| | TB Lite | TB2.1 |
+|---|---|---|
+| trial-minutes in the whole eval | 1,942 | 2,219 |
+| wall clock, first trial to last | 2.41 h | 2.77 h |
+| ÷16 / ÷64 / ÷128 concurrency | 121 / 30 / 15 min | 139 / 35 / 17 min |
+| longest single trial | 29 min | 68 min |
+| model call p50 / p90 | 3.3 s / 14.6 s | 3.0 s / 14.2 s |
+| share of agent time: model / bash | 63% / 37% | 67% / 33% |
+
+Environment setup is 3-4% of trial time and the verifier 6-20%, so a faster
+sandbox backend barely moves a trial; running more of them at once does. With
+the queue drained, the wall clock approaches the longest trial.
+
+Vanillux2Agent supports high concurrency in two ways, adapted from
+shatu/miles#12 (which pins a trial to a gateway-routed engine with
+`X-Session-ID`; we have no inference gateway, so the agent picks the rank):
+
+* **Native async model calls** (`litellm.acompletion`). The agent used to wrap
+  `litellm.completion` in `asyncio.to_thread`, and the default executor has
+  `min(32, cpus + 4)` threads, so beyond ~32 calls in flight the rest waited
+  for a thread.
+* **One DP engine per trial.** Each turn resends the whole conversation. A
+  server with `--dp > 1` balances requests by queue length, so a trial's
+  turns land on different engines and the prefix cached by the previous turn
+  is on the wrong one. `run_eval_in_job.sh` exports `EVAL_DP_SIZE=$DP_SIZE`;
+  the agent pins each trial to the least-loaded rank when it starts and sends
+  `X-Data-Parallel-Rank` on every call. vLLM (0.19.1) and SGLang (0.5.21) both
+  route on that header. Not an agent kwarg, so `config.json` and resume are
+  unchanged.
+
 ### Running the podman path locally
 
 If you're on a node that already has podman, you can skip Beaker:

@@ -262,6 +262,8 @@ export OPENAI_API_BASE="$AGENT_API_BASE"
 # litellm's openai provider then fails with "Missing credentials".
 unset MSWEA_API_KEY
 export OPENAI_BASE_URL="$AGENT_API_BASE"
+# Vanillux2Agent pins each trial to one DP engine (see run_eval_in_job.sh).
+export EVAL_DP_SIZE="$DP_SIZE"
 
 HARBOR_CMD=( uv run harbor run
              --env docker

@@ -52,6 +52,12 @@ RETRY_BASE_DELAY = 2.0
 LLM_TIMEOUT_SECONDS = 5 * 60 * 60
 LLM_OUTER_TIMEOUT_BUFFER_SECONDS = 30
 _STATE_DIR = "/tmp/.vanillux2"
+# Engines behind one data-parallel server (vLLM --data-parallel-size, SGLang
+# --dp-size). run_eval_in_job.sh exports it; unset or 1 means no routing.
+_DP_SIZE_ENV = "EVAL_DP_SIZE"
+# Trials currently pinned to each DP rank, per API base. Every trial runs in
+# this process's event loop, so no lock is needed.
+_DP_ACTIVE_TRIALS: dict[str, list[int]] = {}
 # Harbor's own exec timeout only backstops the in-container `timeout`.
 _EXEC_TIMEOUT_GRACE_SECONDS = 30
 _COMPOSE_PROVIDER_RE = re.compile(
@@ -103,6 +109,8 @@ class Vanillux2Agent(BaseAgent):
         self.persistent_bash = persistent_bash
         self.max_format_errors = max_format_errors
         self.cost: float = 0.0
+        self._dp_rank: int | None = None
+        self._dp_key: str | None = None
 
     async def setup(self, environment: BaseEnvironment) -> None:
         if not self.persistent_bash:
@@ -146,6 +154,7 @@ class Vanillux2Agent(BaseAgent):
             "reasoning_tokens": 0,
         }
         format_errors = 0
+        self._acquire_dp_rank()
 
         try:
             for step in range(self.max_steps):
@@ -235,6 +244,7 @@ class Vanillux2Agent(BaseAgent):
                 if action["type"] == "done" or SUBMIT_MARKER in tool_content:
                     break
         finally:
+            self._release_dp_rank()
             self.logs_dir.mkdir(parents=True, exist_ok=True)
             (self.logs_dir / "trajectory.json").write_text(
                 json.dumps(messages, indent=2, default=str) + "\n"
@@ -257,14 +267,44 @@ class Vanillux2Agent(BaseAgent):
             context.n_input_tokens = usage_totals["prompt_tokens"]
             context.n_output_tokens = usage_totals["completion_tokens"]
 
-    async def _query_with_retry(
-        self, model: str, messages: list[dict[str, Any]]
-    ) -> Any:
-        api_base = (
+    def _api_base(self) -> str | None:
+        return (
             self.api_base
             or os.environ.get("OPENAI_BASE_URL")
             or os.environ.get("OPENAI_API_BASE")
         )
+
+    def _acquire_dp_rank(self) -> None:
+        """Pins this trial to the data-parallel rank with the fewest trials.
+
+        Each turn resends the whole conversation. A DP server balances requests
+        by queue length, so without a pin the turns of one trial land on
+        different engines and the prefix cached by the previous turn is on the
+        wrong engine. The pin keeps all of a trial's turns on one engine.
+        """
+        try:
+            dp_size = int(os.environ.get(_DP_SIZE_ENV) or 1)
+        except ValueError:
+            dp_size = 1
+        if dp_size <= 1 or self._dp_rank is not None:
+            return
+        self._dp_key = self._api_base() or ""
+        active = _DP_ACTIVE_TRIALS.setdefault(self._dp_key, [0] * dp_size)
+        if len(active) < dp_size:
+            active.extend([0] * (dp_size - len(active)))
+        self._dp_rank = min(range(dp_size), key=active.__getitem__)
+        active[self._dp_rank] += 1
+
+    def _release_dp_rank(self) -> None:
+        if self._dp_rank is None:
+            return
+        _DP_ACTIVE_TRIALS[self._dp_key or ""][self._dp_rank] -= 1
+        self._dp_rank = None
+
+    async def _query_with_retry(
+        self, model: str, messages: list[dict[str, Any]]
+    ) -> Any:
+        api_base = self._api_base()
         for attempt in range(1, MAX_RETRIES + 1):
             try:
                 llm_timeout = LLM_TIMEOUT_SECONDS
@@ -286,11 +326,17 @@ class Vanillux2Agent(BaseAgent):
                     completion_kwargs["top_p"] = self.top_p
                 if self.top_k is not None:
                     completion_kwargs.setdefault("extra_body", {})["top_k"] = self.top_k
+                if self._dp_rank is not None:
+                    # vLLM and SGLang both route on this header.
+                    completion_kwargs["extra_headers"] = {
+                        "X-Data-Parallel-Rank": str(self._dp_rank)
+                    }
+                # Native async: a call waiting on the server holds no thread.
+                # asyncio.to_thread(litellm.completion) did, and the default
+                # executor has min(32, cpus + 4) threads, so above ~32
+                # concurrent trials the rest queued for a thread.
                 return await asyncio.wait_for(
-                    asyncio.to_thread(
-                        litellm.completion,
-                        **completion_kwargs,
-                    ),
+                    litellm.acompletion(**completion_kwargs),
                     timeout=llm_timeout + LLM_OUTER_TIMEOUT_BUFFER_SECONDS,
                 )
             except ABORT_EXCEPTIONS:

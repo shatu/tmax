@@ -570,6 +570,11 @@ export OPENAI_API_BASE="http://localhost:$API_PORT/v1"
 # container falls back to https://api.openai.com and every trial exits
 # with NotFoundError: Hosted_vllmException on step 1.
 export OPENAI_BASE_URL="http://localhost:$API_PORT/v1"
+# Vanillux2Agent pins each trial to one of the server's DP engines (header
+# X-Data-Parallel-Rank) so every turn reuses the prefix its previous turn left
+# in that engine's cache. Not an agent kwarg, so config.json (and resume) is
+# unchanged.
+export EVAL_DP_SIZE="$DP_SIZE"
 
 if [ -z "${HOSTED_VLLM_MODEL_INFO:-}" ]; then
     MODEL_INFO_MAX_INPUT_TOKENS="${MAX_MODEL_LEN:-40960}"
