@@ -243,10 +243,19 @@ shatu/miles#12 (which pins a trial to a gateway-routed engine with
   route on that header. Not an agent kwarg, so `config.json` and resume are
   unchanged.
 
-  Replaying 64 recorded tmax-4b TB Lite trajectories (12 turns each, recorded
-  bash times between calls) against vLLM 0.19.1 tp1 dp2 on 2 L40S at 16
-  concurrent: prefix-cache hit rate 67% → 81%, model call p50 6.0 → 5.6 s,
-  p90 10.6 → 9.7 s.
+  Replaying recorded tmax-4b TB Lite trajectories (12 turns each, recorded
+  bash times between calls) against vLLM 0.19.1 tp1 dp2 on 2 L40S, old agent
+  vs new, same trials, prefix cache reset between runs:
+
+  | concurrent trials | prefix-cache hit | model call p50 / p90 | replay wall | prompt tokens per engine |
+  |---|---|---|---|---|
+  | 16, old | 67% | 6.0 / 10.6 s | 882 s | 3.3M / 3.2M |
+  | 16, new | 81% | 5.6 / 9.7 s | 875 s | 3.4M / 2.9M |
+  | 64, old | 31% | 18.9 / 43.1 s | 902 s | 7.0M / 14.4M |
+  | 64, new | 78% | 11.3 / 22.3 s | 730 s | 6.9M / 6.5M |
+
+  At 64 the old path's cache hits collapse and one engine gets twice the
+  work; pinning keeps both near the 16-trial level.
 
 ### Task containers on a LiteRegistry fleet (`--gateway`)
 

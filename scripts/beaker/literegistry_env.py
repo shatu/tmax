@@ -136,12 +136,11 @@ class LiteRegistryEnvironment(BaseEnvironment):
             )
 
     def _validate_definition(self) -> None:
+        # Never raise here: harbor builds the environment in Trial.create(),
+        # outside the trial's error handling, and an exception there cancels
+        # every running trial (one TaskGroup). A task without an image fails
+        # in start() instead, as one errored trial.
         self._image = self.task_env_config.docker_image
-        if not self._image:
-            raise ValueError(
-                f"{self.environment_name}: the LiteRegistry environment needs a prebuilt "
-                "image ([environment] docker_image in task.toml); it cannot build Dockerfiles"
-            )
         self._workdir: str | None = self.task_env_config.workdir
         self._client: PodmanClient | None = None
         self._session = None
@@ -149,6 +148,11 @@ class LiteRegistryEnvironment(BaseEnvironment):
     # --- lifecycle -----------------------------------------------------------
 
     async def start(self, force_build: bool) -> None:
+        if not self._image:
+            raise RuntimeError(
+                f"{self.environment_name}: the LiteRegistry environment needs a prebuilt "
+                "image ([environment] docker_image in task.toml); it cannot build Dockerfiles"
+            )
         gateway = os.environ[GATEWAY_ENV].rstrip("/")
         self._client = PodmanClient(
             gateway, service=os.environ.get(SERVICE_ENV) or "podman", workdir="/"
